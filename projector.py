@@ -95,7 +95,7 @@ def evaluate_levels(W, params, stats, marks):
     return [probe(*g) for g in groups]
 
 
-def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None):
+def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None, checkpoint=None, verify_only=False):
     """Seed initializes backbone and, by default, head. Stream selects training randomness."""
     if stream is None:
         stream = seed
@@ -131,9 +131,19 @@ def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None):
     )
     b = 64
     losses = []
-    for layer, metrics in zip(
-        ("conv", "backbone", "projector"), evaluate_levels(W, params, stats, marks)
-    ):
+    def evaluate(step):
+        if verify_only:
+            import hashlib
+            if checkpoint is not None:
+                checkpoint(step, W, params, stats, m, v, rng, offsets, projections)
+            digest = hashlib.sha256(b''.join(a.tobytes() for a in weights)).hexdigest()
+            return [('state', (digest,))]
+        levels = evaluate_levels(W, params, stats, marks)
+        if checkpoint is not None:
+            checkpoint(step, W, params, stats, m, v, rng, offsets, projections, levels, losses)
+        return zip(("conv", "backbone", "projector"), levels)
+
+    for layer, metrics in evaluate(0):
         yield [seed, mode, 0, layer, None, None, None, *metrics]
     for step in range(1, steps + 1):
         ids = np.tile(rng.choice(train, b, replace=False), 2)
@@ -162,16 +172,13 @@ def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None):
                 / (np.sqrt(v[j] / (1 - 0.999**step)) + 1e-8)
             )
         if step in (1, 200, 500, 1000, 2000, 3000, 4000, 6000, 9000, steps):
-            for layer, metrics in zip(
-                ("conv", "backbone", "projector"),
-                evaluate_levels(W, params, stats, marks),
-            ):
+            for layer, metrics in evaluate(step):
                 yield [
                     seed,
                     mode,
                     step,
                     layer,
-                    *np.mean(losses[-100:], axis=0),
+                    *(() if verify_only else np.mean(losses[-100:], axis=0)),
                     *metrics,
                 ]
 
