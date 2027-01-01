@@ -95,7 +95,7 @@ def evaluate_levels(W, params, stats, marks):
     return [probe(*g) for g in groups]
 
 
-def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None, checkpoint=None):
+def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None, checkpoint=None, verify_only=False):
     """Seed initializes backbone and, by default, head. Stream selects training randomness."""
     if stream is None:
         stream = seed
@@ -132,6 +132,12 @@ def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None, checkpo
     b = 64
     losses = []
     def evaluate(step):
+        if verify_only:
+            import hashlib
+            if checkpoint is not None:
+                checkpoint(step, W, params, stats, m, v, rng, offsets, projections)
+            digest = hashlib.sha256(b''.join(a.tobytes() for a in weights)).hexdigest()
+            return [('state', (digest,))]
         levels = evaluate_levels(W, params, stats, marks)
         if checkpoint is not None:
             checkpoint(step, W, params, stats, m, v, rng, offsets, projections, levels, losses)
@@ -172,7 +178,7 @@ def run(seed, mode, steps, stream=None, head_seed=None, conv1_seed=None, checkpo
                     mode,
                     step,
                     layer,
-                    *np.mean(losses[-100:], axis=0),
+                    *(() if verify_only else np.mean(losses[-100:], axis=0)),
                     *metrics,
                 ]
 

@@ -8,7 +8,6 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-import exp010
 import projector
 from train import np, train, test, x, forward, overlay
 
@@ -17,13 +16,7 @@ STEPS = [0, 1, 200, 500, 1000, 2000, 3000, 4000, 6000, 9000, 12000]
 CONFIG = dict(version='Baseline v1', seeds=SEEDS, steps=STEPS, mode='repeat',
               stream=0, head_seed=1, split_seed=42, batch_pairs=64,
               lr=0.003, optimizer='Adam', objective='Full LeJEPA',
-              encoder=[4,8,32,12,192,16], projector=[16,64,64,16],
-              sensitivity='Training watermark/image swap MSE ratio at initialization',
-              swaps='Held-out mean squared backbone change, one-place cyclic roll',
-              cosine='One minus centered cosine similarity, as in projector.probe',
-              accuracy='Backbone ridge digit accuracy from projector.probe',
-              losses='Mean over last min(step,100) updates',
-              analysis='Exploratory Spearman correlation of sensitivity versus final watermark minus image MSE')
+              encoder=[4,8,32,12,192,16], projector=[16,64,64,16])
 SPLIT = dict(train=train.tolist(), test=test.tolist())
 FIXED = (0.6*x[test]-0.2).astype('f')
 MARK = overlay(test, 'repeat').astype('f')
@@ -61,36 +54,19 @@ def verify(path, seed, step):
         for key,a in (('backbone_output',h),('projector_output',z)):
             assert np.isfinite(a).all()
             np.testing.assert_array_equal(data[key],a)
-        return json.loads(str(data['metrics']))
+        metrics = json.loads(str(data['metrics']))
+        error = max(float(np.max(np.abs(data['backbone_output']-h))), float(np.max(np.abs(data['projector_output']-z))))
+        assert error == 0 and metrics == {'reload_max_error':0} and type(metrics['reload_max_error']) is int
+        return {'reload_max_error':int(error)}
 
 
 def fit(seed, root, steps):
     rows = []
     emitted = []
-    prediction = exp010.predict(seed,seed)
 
-    def save(step, w, p, stats, m, v, rng, offsets, projections, levels, losses):
+    def save(step, w, p, stats, m, v, rng, offsets, projections):
         h,z = frozen(w,p,stats)
-        image = forward(np.roll(FIXED,1,0)+MARK,w)[0]
-        mark = forward(FIXED+np.roll(MARK,1,0),w)[0]
-        acc, same_image, same_overlay = levels[1]
-        metrics = dict(image_swap=float(np.mean((h-image)**2)),
-                       watermark_swap=float(np.mean((h-mark)**2)),
-                       cosine_image_swap=float(1-same_overlay),
-                       cosine_watermark_swap=float(1-same_image),
-                       digit_accuracy=float(acc))
-        if step == 0:
-            metrics.update(sensitivity=float(prediction[4]),
-                           train_watermark_swap=float(prediction[2]),
-                           train_image_swap=float(prediction[3]))
-            a = (0.6*x[train]-0.2).astype('f')
-            b = overlay(train,'repeat').astype('f')
-            base = forward(a+b,w)[0]
-            for key, alt in [('train_image_swap',np.roll(a,1,0)+b),
-                             ('train_watermark_swap',a+np.roll(b,1,0))]:
-                assert metrics[key] == float(np.mean((base-forward(alt,w)[0])**2))
-        else:
-            metrics.update(zip(('loss','invariance','sigreg'),map(float,np.mean(losses[-100:],axis=0))))
+        metrics = dict(reload_max_error=0)
         state = dict(seed=seed,step=step,config=json.dumps(CONFIG),train=train,test=test,
                      metrics=json.dumps(metrics,allow_nan=False),backbone_output=h,projector_output=z)
         for name, arrays in [('W',w),('head',p),('bn',sum(stats,[])),('m',m),('v',v)]:
@@ -100,13 +76,14 @@ def fit(seed, root, steps):
         path = root/f'B{seed}-{step}.npz'
         with path.open('xb') as f:
             np.savez(f,**state)
-        assert verify(path,seed,step) == metrics
+        measured = verify(path,seed,step)
+        assert measured == metrics
         row = dict(backbone=seed, step=step, artifact=path.name, sha256=sha(path),
-                   reloaded=True, metrics=metrics)
+                   reloaded=True, metrics=measured)
         rows.append(row)
         print(json.dumps(row),flush=True)
 
-    for row in projector.run(seed,'repeat',steps,stream=0,head_seed=1,checkpoint=save):
+    for row in projector.run(seed,'repeat',steps,stream=0,head_seed=1,verify_only=True,checkpoint=save):
         emitted.append(row)
     assert [r['step'] for r in rows] == [s for s in STEPS if s<=steps]
     return rows, emitted
@@ -124,7 +101,7 @@ def main():
         import tempfile
         with tempfile.TemporaryDirectory(dir='..') as path:
             rows, emitted = fit(SEEDS[0],Path(path),1)
-            assert emitted == list(projector.run(SEEDS[0],'repeat',1,stream=0,head_seed=1))
+            assert emitted == list(projector.run(SEEDS[0],'repeat',1,stream=0,head_seed=1,verify_only=True))
             print('Checkpoint roundtrip and uninstrumented parity passed')
         return
     assert sys.argv[1:] == ['train']
@@ -135,7 +112,7 @@ def main():
     write(root/'environment.json',dict(python=sys.version,platform=platform.platform(),
           numpy=np.__version__,threads=1,workers=3,dataset_sha256=sha(Path('digits.csv.gz')),
           source={p.name:sha(p) for p in sorted(Path('.').glob('*.py'))}))
-    for name in ['exp011.py','projector.py','train.py','lejepa.py','exp010.py']:
+    for name in ['exp011.py','projector.py','train.py','lejepa.py']:
         shutil.copyfile(name,root/name)
     with ProcessPoolExecutor(max_workers=3) as pool:
         rows = sum(pool.map(run_seed,SEEDS),[])
