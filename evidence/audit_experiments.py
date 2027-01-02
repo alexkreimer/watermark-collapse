@@ -27,8 +27,14 @@ for path in sorted((root/'experiments').iterdir()):
   prop=read(root/'proposals'/e['proposal']/'record.json')['body']
   assert prop['experiment']==e['id']
  for idx,r in enumerate(e['results'],1):
-  if 'receipt' not in r:continue
   run=path/'runs'/('%03d'%idx)
+  if 'receipt' not in r:
+   if r.get('archive'):
+    assert read(run/'archive.json') == r['archive']
+    for name,entry in r['archive'].items():
+     assert sha(run/'artifacts'/name)==entry['sha256']
+     assert hashlib.sha256(sp.check_output(['git','show',entry['revision']+':results/'+name])).hexdigest()==entry['sha256']
+   continue
   rc=read(run/'receipt.json');sub=read(run/'submission.json');a=run/'artifacts'
   assert r['receipt']==rc and r['submission']==sub
   assert set(x.name for x in a.iterdir())==set(rc['hashes'])=={m['id'] for m in sub['artifacts']}
@@ -39,15 +45,21 @@ for path in sorted((root/'experiments').iterdir()):
   assert get('cat-file','-t',rev)=='commit'
   pinned=set(get('ls-tree','-r',rev).splitlines())
   has={x.split()[2] for x in pinned}
+  assert sha(run/'source.patch')==rc['patch_digest'] and sha(run/'submission.json')==rc['submission_digest']
   print(path.name,idx,rev[:8],'onMain',sp.call(['git','merge-base','--is-ancestor',rev,'main'])==0,'n',len(rc['hashes']),'patch',sha(run/'source.patch')==rc['patch_digest'],'submission',sha(run/'submission.json')==rc['submission_digest'])
   for py in a.glob('*.py'):
    blob=get('hash-object',str(py))
-   if blob not in has: print(' extra:',py.name,blob in blobs,blob in main)
+   if blob not in has:
+    assert (path.name,idx,py.name) in {('EXP-012',3,'compare.py'),('EXP-013',1,'repeat_control.py')}
+    assert blob in main
+    print(' recovered on main:',py.name)
+   else:
+    assert get('rev-parse',rev+':'+py.name)==blob
   for env in a.glob('*environment.json'):
    v=read(env)
    if v.get('dataset_sha256'):assert sha(P('digits.csv.gz'))==v['dataset_sha256']
    for name,h in v.get('source',{}).items():
-    if hashlib.sha256(sp.check_output(['git','show',rev+':'+name])).hexdigest()!=h:print('diff',name)
+    assert hashlib.sha256(sp.check_output(['git','show',rev+':'+name])).hexdigest()==h,name
   if path.name=='EXP-011':
    for f in list(a.glob('*.npz'))[:1]:
     with np.load(f) as z:print(f.name,z['m0'].dtype)
@@ -166,9 +178,22 @@ def probes(i,j=1,prefix=''):
  print(i,j,prefix,'verified')
  return scores['metrics']
 for j in [1,2,3]:probes(12,j)
-for i in [14,15,16]:
- data={arm:probes(i,1,arm+'-') for arm in ('control','treatment')}
- pairs=read(art(i)/'paired.json')['results']
+checks=0
+for i,j in [(14,1),(15,1),(16,1),(14,2)]:
+ if j==2 and not art(i,j).is_dir():continue
+ data={arm:probes(i,j,arm+'-') for arm in ('control','treatment')}
+ if i==14 and j==2:
+  old=read(art(14)/'training.json')['runs']
+  repeat=read(art(i,j)/'training.json')['runs']
+  assert len(repeat)==len(old)==10
+  for row in repeat:
+   prev,=[r for r in old if r['file']==row['file']]
+   assert (row['start'],row['stream'])==(prev['start'],prev['stream'])
+   assert sha(art(i,j)/row['file'])==row['sha256']
+   with np.load(art(i,j)/row['file']) as z:
+    assert all(z[f'{key}{k}'].dtype==np.float32 for key in ('m','v') for k in range(13))
+ pairs=read(art(i,j)/'paired.json')['results']
+ checks+=len(pairs)
  assert len(pairs)==16
  for r in pairs:
   for arm in data:
@@ -177,7 +202,7 @@ for i in [14,15,16]:
   delta=np.subtract(r['treatment'],r['control'])
   np.testing.assert_allclose(delta,r['delta'])
   np.testing.assert_allclose(np.percentile([sum(a)/5 for a in itertools.product(delta,repeat=5)],[2.5,97.5]),r['ci95'],atol=1e-10)
-print('48 paired intervals verified')
+print(checks,'paired intervals verified')
 
 
 # First-step optimizer precision comparison
@@ -205,6 +230,7 @@ with np.load(art(11,2)/'B8949617-0.npz') as d,np.load(art(11,2)/'B8949617-1.npz'
    arr=(w+p)[j].copy()
    arr-=.003*m/(1-.9)/(np.sqrt(v/(1-.999))+1e-8)
    errs.extend(abs(arr-(ref[f'W{j}'] if j<3 else ref[f'head{j-3}'])).flatten())
+  if mode==0:assert np.count_nonzero(errs)==0 and m.dtype==np.float32
   print(mode,m.dtype,np.count_nonzero(errs),len(errs),max(errs))
 for i in (14,15,16):
  print(i,[(f.name,str(np.load(f)['m0'].dtype)) for f in art(i).glob('*-B*.npz')])
@@ -250,3 +276,4 @@ if '--full' in sys.argv:
       print(seed,'ok',flush=True)
      print(np.sqrt(np.mean(vals,0)))
 print("Audit finished. Inspect Git coverage, digests and precision above.")
+
