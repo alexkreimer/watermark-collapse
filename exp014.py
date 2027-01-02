@@ -21,7 +21,14 @@ def run(job):
         group=lambda k,n:[d[f'{k}{i}'] for i in range(n)]
         W,params,bn=group('W',3),group('head',10),group('bn',4)
         stats=[bn[:2],bn[2:]]
-        m,v=group('m',13),group('v',13)
+        # P11 serializes Python zeroes as int64 arrays. Restore the scalar
+        # initializer so NumPy retains float32 on the first Adam update.
+        for key in ("m", "v"):
+            for moment in group(key, len(W) + len(params)):
+                if moment.shape != () or moment.item() != 0:
+                    raise ValueError("Expected step-zero Adam state")
+        m = [0] * (len(W) + len(params))
+        v = [0] * (len(W) + len(params))
         rng,offsets,projections=[np.random.default_rng(0) for _ in range(3)]
         for name,g in zip(('rng','offsets','projections'),(rng,offsets,projections)):
             g.bit_generator.state=json.loads(str(d[name]))
@@ -56,6 +63,8 @@ def run(job):
         for j, g in enumerate(backward(dh, W, cache) + grads):
             m[j] = 0.9 * m[j] + 0.1 * g
             v[j] = 0.999 * v[j] + 0.001 * g * g
+            if step == 1 and (m[j].dtype != np.float32 or v[j].dtype != np.float32):
+                raise ValueError("Adam moments must match P11 float32")
             weights[j] -= (
                 0.003
                 * m[j]
