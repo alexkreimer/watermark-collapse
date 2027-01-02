@@ -58,6 +58,7 @@ def model(A,Y,B,seed,hidden,epochs):
     def predict(X):
         U=np.maximum(X@P[0]+P[1],0) if hidden else X
         return U@P[-2]+P[-1],U
+    predict.params=P
     M=[0]*len(P)
     V=M.copy()
     t=0
@@ -98,11 +99,13 @@ def decode(H,Y,seed,hidden):
     _,predict=next(model(A,Y,B,seed,hidden,best))
     z=predict(B)[0]
     assert np.isfinite(z).all()
-    return z,dict(epoch=best,validation_loss=losses)
+    return z,predict(A)[0],predict.params,dict(epoch=best,validation_loss=losses)
 
 def summary(a):
+    n=a.shape[1]
+    weights=counts if n==397 else train_counts
     return dict(mean=float(a.mean()),sd_across_seeds=float(a.mean(1).std(ddof=1)),
-                ci95=np.percentile(counts@a.mean(0)/397,[2.5,97.5]).tolist(),
+                ci95=np.percentile(weights@a.mean(0)/n,[2.5,97.5]).tolist(),
                 per_seed=a.mean(1).tolist())
 
 cache,log=verify()
@@ -119,6 +122,8 @@ truth=[y[test],bits[1400:]]
 major=[np.full(397,labels[0].sum(0).argmax()),np.tile(labels[1].mean(0)>.5,(397,1))]
 raw=dict(ids=ids,digits=y[ids],bits=bits,major_digit=major[0],major_bits=major[1])
 counts=np.random.default_rng(12012).multinomial(397,np.full(397,1/397),size=5000)
+train_counts=np.random.default_rng(12013).multinomial(1400,np.full(1400,1/1400),size=5000)
+probes={}
 metrics=[]
 controls=[]
 intervals=[]
@@ -127,6 +132,9 @@ for rec in log:
     s=rec['backbone']
     H=cache[s].astype(float)
     raw[f'B{s}']=cache[s]
+    probes[f'B{s}_mean']=H[:1400].mean(0)
+    probes[f'B{s}_sd']=np.maximum(H[:1400].std(0),1e-8)
+    train_scores=np.empty((2,2,3,2,1400))
     scores=np.empty((2,2,3,2,397))
     for seed in seeds:
         rng=np.random.default_rng(900+seed)
@@ -140,7 +148,16 @@ for rec in log:
                 key=f'B{s}_{family}_{seed}_{shuffle}'
                 for j,signal in enumerate(['digit','bit']):
                     Y=labels[j]
-                    z,info=decode(H,Y[perm] if shuffle else Y,seed,f==1)
+                    assigned=Y[perm] if shuffle else Y
+                    z,train_z,params,info=decode(H,assigned,seed,f==1)
+                    assert np.isfinite(train_z).all()
+                    prefix=key+'_'+signal
+                    for idx,arr in enumerate(params):
+                        probes[prefix+f'_p{idx}']=arr
+                    train_pred=train_z.argmax(1) if j==0 else (train_z>0).astype(np.uint8)
+                    raw[prefix+'_train']=train_pred
+                    target=assigned.argmax(1) if j==0 else assigned
+                    train_scores[shuffle,f,seed,j]=(train_pred==target).reshape(1400,-1).mean(1)
                     pred=z.argmax(1) if j==0 else (z>0).astype(int)
                     raw[key+'_'+signal+'_logits']=z
                     raw[key+'_'+signal]=pred
@@ -148,15 +165,28 @@ for rec in log:
                     scores[shuffle,f,seed,j]=(pred==truth[j]).reshape(397,-1).mean(1)
                 digit,bit=scores[shuffle,f,seed].mean(1).tolist()
                 row=dict(**base,n=397,embedding_id=rec['embedding_id'],split_id=expected['split.json'],digit_accuracy=digit,bit_accuracy=bit)
+                row['train_digit_accuracy'],row['train_bit_accuracy']=train_scores[shuffle,f,seed].mean(1).tolist()
                 (controls if shuffle else metrics).append(row)
+                if shuffle:
+                    assert all(metrics[-1][k]==v for k,v in base.items())
+                    for sig in ('digit','bit'):
+                        metrics[-1][f'shuffled_train_{sig}_accuracy']=row[f'train_{sig}_accuracy']
+                        metrics[-1][f'shuffled_test_{sig}_accuracy']=row[f'{sig}_accuracy']
     for j,signal in enumerate(['digit','bit']):
         a,c=scores[0,:,:,j]
         u,v=scores[1,:,:,j]
         m=(major[j]==truth[j]).reshape(397,-1).mean(1)
         intervals.append(dict(backbone=s,signal=signal,linear=summary(a),nonlinear=summary(c),nonlinear_minus_linear=summary(c-a),majority=summary(np.tile(m,(3,1))),linear_shuffled=summary(u),nonlinear_shuffled=summary(v),linear_minus_shuffled=summary(a-u),nonlinear_minus_shuffled=summary(c-v),linear_minus_majority=summary(a-m),nonlinear_minus_majority=summary(c-m)))
+        for f,family in enumerate(families):
+            real,shuf=train_scores[:,f,:,j]
+            intervals[-1]['train_'+family]=summary(real)
+            intervals[-1]['train_'+family+'_shuffled']=summary(shuf)
+            intervals[-1]['train_'+family+'_minus_shuffled']=summary(real-shuf)
+        intervals[-1]['train_nonlinear_minus_linear']=summary(train_scores[0,1,:,j]-train_scores[0,0,:,j])
     print(s,'complete',flush=True)
 assert len(metrics)==len(controls)==30 and len(tuning)==120
+np.savez_compressed(O/'probes.npz',**probes)
 np.savez_compressed(O/'predictions.npz',**raw)
 write('baselines.json',dict(majority=dict(digit_accuracy=float((major[0]==truth[0]).mean()),bit_accuracy=float((major[1]==truth[1]).mean())),shuffled=controls,method='Training majorities break ties toward the smallest value. Shuffle whole target rows within fit and validation independently, then refit using that permutation.'))
-write('intervals.json',dict(method='5000 paired percentile bootstrap samples of 397 test images, RNG 12012, keeping bits together and averaging matched probe seeds 0, 1, 2 within each image. SD uses three seed accuracies.',results=intervals))
-write('scores.json',dict(metrics=metrics,tuning=tuning,method='Adam 0.01, batch 140, choose minimum validation CE or mean BCE at epochs 10, 30, 60 using 1120/280 split seed 12. Refit from scratch on all 1400. Recompute standardization on each fitting subset.',arrays='Rows follow train then test. Predictions and logits are test only, keyed B{backbone}_{family}_{seed}_{shuffle flag}_{signal}. Bits are MSB first. Embedding ID hashes raw C-order float32 bytes.'))
+write('intervals.json',dict(method='5000 paired percentile bootstrap samples of 397 test images, RNG 12012, keeping bits together and averaging matched probe seeds 0, 1, 2 within each image. SD uses three seed accuracies. Training intervals use 1400 images and RNG 12013, conditional on fitted probes without refitting. Training labels follow assignment. Test labels are always true.',results=intervals))
+write('scores.json',dict(metrics=metrics,tuning=tuning,method='Adam 0.01, batch 140, choose minimum validation CE or mean BCE at epochs 10, 30, 60 using 1120/280 split seed 12. Refit from scratch on all 1400. Recompute standardization on each fitting subset.',arrays='Rows follow train then test. Test predictions keyed B{backbone}_{family}_{seed}_{shuffle flag}_{signal}. Suffix _logits for test scores and _train for train predictions. probes.npz stores B{backbone}_mean and _sd, and _p0 onward per prediction key in alternating weight and bias order. Bits are MSB first. Embedding ID hashes raw C-order float32 bytes.'))
